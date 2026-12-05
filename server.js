@@ -1,140 +1,117 @@
-const express = require('express');
-const helmet = require('helmet');
-const crypto = require('crypto');
-const path = require('path');
-const Database = require('better-sqlite3');
-
-const app = express();
-app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: '200kb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+// Budget Folders backend: permanent accounts (SQLite), hashed PINs, persistent sessions, daily backups.
+const express = require('express'), Database = require('better-sqlite3'), bcrypt = require('bcryptjs');
+const crypto = require('crypto'), path = require('path'), fs = require('fs');
 
 const PORT = process.env.PORT || 3000;
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const fs = require('fs');
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const db = new Database(path.join(DATA_DIR, 'budget.sqlite'));
-db.pragma('journal_mode = WAL');
-db.exec(`
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL DEFAULT '',
-  account_code TEXT UNIQUE NOT NULL,
-  pin_salt TEXT NOT NULL,
-  pin_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS user_data (
-  user_id TEXT PRIMARY KEY,
-  data_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-`);
-// Backward-compatible migration for existing databases.
-try { db.exec("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT ''"); } catch (e) { if (!String(e.message).includes('duplicate column')) throw e; }
+const DIR = process.env.DATA_DIR || path.join(__dirname, 'data'); // MUST point to a persistent disk in production
+fs.mkdirSync(path.join(DIR, 'backups'), { recursive: true });
 
-const attempts = new Map();
-function rateLimit(req, res, next) {
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
-  const now = Date.now();
-  let entry = attempts.get(ip);
-  if (!entry || now - entry.start > 15 * 60 * 1000) entry = { start: now, count: 0 };
-  entry.count++;
-  attempts.set(ip, entry);
-  if (entry.count > 40) return res.status(429).json({ error: 'Too many attempts. Wait 15 minutes and try again.' });
-  next();
-}
-function hashPin(pin, salt) {
-  return crypto.scryptSync(pin, salt, 64).toString('hex');
-}
-function validPin(pin) { return typeof pin === 'string' && /^\d{6}$/.test(pin); }
-function newAccountCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code;
-  do { code = Array.from(crypto.randomBytes(8), b => chars[b % chars.length]).join(''); }
-  while (db.prepare('SELECT 1 FROM users WHERE account_code=?').get(code));
-  return code;
-}
-function tokenHash(token) { return crypto.createHash('sha256').update(token).digest('hex'); }
-function auth(req, res, next) {
-  const raw = req.headers.authorization || '';
-  const token = raw.startsWith('Bearer ') ? raw.slice(7) : '';
-  if (!token) return res.status(401).json({ error: 'Please unlock your account.' });
-  const session = db.prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash=?').get(tokenHash(token));
-  if (!session || session.expires_at < Date.now()) {
-    if (session) db.prepare('DELETE FROM sessions WHERE token_hash=?').run(tokenHash(token));
-    return res.status(401).json({ error: 'Session expired. Please unlock again.' });
-  }
-  req.userId = session.user_id;
-  next();
-}
-app.get('/api/health', (req,res) => res.json({ok:true}));
-app.post('/api/register', rateLimit, (req,res) => {
-  const pin = String(req.body.pin || '');
-  const name = String(req.body.name || '').trim().slice(0,60);
-  const income = Number(req.body.income);
-  if (!name) return res.status(400).json({error:'Enter your name.'});
-  if (!Number.isFinite(income) || income < 0 || income > 100000000) return res.status(400).json({error:'Enter a valid monthly income.'});
-  if (!validPin(pin)) return res.status(400).json({error:'Choose a PIN with exactly 6 digits.'});
-  const id = crypto.randomUUID();
-  const accountCode = newAccountCode();
-  const salt = crypto.randomBytes(16).toString('hex');
-  const pinHash = hashPin(pin, salt);
-  const now = new Date().toISOString();
-  db.prepare('INSERT INTO users (id,name,account_code,pin_salt,pin_hash,created_at) VALUES (?,?,?,?,?,?)')
-    .run(id, name, accountCode, salt, pinHash, now);
-  const defaultData = {
-    income,
-    folders: [],
-    transactions: []
-  };
-  db.prepare('INSERT INTO user_data (user_id,data_json,updated_at) VALUES (?,?,?)')
-    .run(id, JSON.stringify(defaultData), now);
+const db = new Database(path.join(DIR, 'budget.db'));
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+db.exec(`
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+  pin_hash TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS budgets(
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  json TEXT NOT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS sessions(
+  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at INTEGER NOT NULL);`);
+
+const q = {
+  userByCode: db.prepare('SELECT * FROM users WHERE code=?'),
+  addUser: db.prepare('INSERT INTO users(code,name,pin_hash) VALUES(?,?,?)'),
+  getBudget: db.prepare('SELECT json FROM budgets WHERE user_id=?'),
+  putBudget: db.prepare(`INSERT INTO budgets(user_id,json) VALUES(?,?)
+    ON CONFLICT(user_id) DO UPDATE SET json=excluded.json, updated_at=CURRENT_TIMESTAMP`),
+  addSession: db.prepare('INSERT INTO sessions VALUES(?,?,?)'),
+  session: db.prepare('SELECT user_id FROM sessions WHERE token_hash=? AND expires_at>?'),
+  delSession: db.prepare('DELETE FROM sessions WHERE token_hash=?'),
+  purge: db.prepare('DELETE FROM sessions WHERE expires_at<=?'),
+};
+
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const SESSION_MS = 90 * 24 * 3600 * 1000;
+const newCode = () => { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let c = 'BF-';
+  for (const b of crypto.randomBytes(8)) c += A[b % A.length]; return c; };
+function startSession(userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)')
-    .run(tokenHash(token), id, Date.now() + 30*24*60*60*1000);
-  res.json({token, accountCode, data:defaultData});
-});
-app.post('/api/login', rateLimit, (req,res) => {
-  const accountCode = String(req.body.accountCode || '').trim().toUpperCase();
-  const pin = String(req.body.pin || '');
-  const user = db.prepare('SELECT * FROM users WHERE account_code=?').get(accountCode);
-  if (!user || !validPin(pin) || hashPin(pin,user.pin_salt) !== user.pin_hash) {
-    return res.status(401).json({error:'Account code or PIN is incorrect.'});
+  q.addSession.run(sha(token), userId, Date.now() + SESSION_MS);
+  return token;
+}
+
+// Brute-force protection: 8 failed logins per IP per 15 min.
+const fails = new Map();
+const blocked = ip => { const f = fails.get(ip); return f && f.n >= 8 && Date.now() - f.t < 15 * 60000; };
+const fail = ip => { const f = fails.get(ip); fails.set(ip, f && Date.now() - f.t < 15 * 60000 ? { n: f.n + 1, t: f.t } : { n: 1, t: Date.now() }); };
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '2mb' }));
+
+const auth = (req, res, next) => {
+  const t = (req.headers.authorization || '').replace('Bearer ', '');
+  const s = t && q.session.get(sha(t), Date.now());
+  if (!s) return res.status(401).json({ error: 'Session expired. Please sign in again.' });
+  req.userId = s.user_id; req.tokenHash = sha(t); next();
+};
+const emptyData = income => ({ income, folders: [], transactions: [], monthClosures: {},
+  cycleStart: '', cycleEnd: '', lastCycleReport: null, cycleHistory: [] });
+
+app.post('/api/register', async (req, res) => {
+  const { name, income, pin } = req.body || {};
+  if (!name?.trim() || !/^\d{6}$/.test(pin || '') || !(Number(income) >= 0))
+    return res.status(400).json({ error: 'Enter name, income and a 6-digit PIN.' });
+  const hash = await bcrypt.hash(pin, 12);
+  let code, id;
+  for (let i = 0; i < 5 && !id; i++) {
+    code = newCode();
+    try { id = q.addUser.run(code, name.trim().slice(0, 60), hash).lastInsertRowid; } catch (e) { if (i === 4) throw e; }
   }
-  const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions (token_hash,user_id,expires_at) VALUES (?,?,?)')
-    .run(tokenHash(token), user.id, Date.now() + 30*24*60*60*1000);
-  const row = db.prepare('SELECT data_json FROM user_data WHERE user_id=?').get(user.id);
-  res.json({token, accountCode:user.account_code, data:JSON.parse(row.data_json)});
+  const data = emptyData(Number(income));
+  q.putBudget.run(id, JSON.stringify(data));
+  res.json({ accountCode: code, token: startSession(id), data });
 });
-app.get('/api/data', auth, (req,res) => {
-  const row = db.prepare('SELECT data_json,updated_at FROM user_data WHERE user_id=?').get(req.userId);
-  if (!row) return res.status(404).json({error:'Budget data not found.'});
-  res.json({data:JSON.parse(row.data_json), updatedAt:row.updated_at});
+
+app.post('/api/login', async (req, res) => {
+  if (blocked(req.ip)) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+  const { accountCode, pin } = req.body || {};
+  const u = q.userByCode.get(String(accountCode || '').trim().toUpperCase());
+  const ok = await bcrypt.compare(String(pin || ''), u ? u.pin_hash : '$2a$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidi');
+  if (!u || !ok) { fail(req.ip); return res.status(401).json({ error: 'Account code or PIN is incorrect.' }); }
+  fails.delete(req.ip);
+  const row = q.getBudget.get(u.id);
+  res.json({ accountCode: u.code, token: startSession(u.id), data: row ? JSON.parse(row.json) : emptyData(0) });
 });
-app.put('/api/data', auth, (req,res) => {
-  const data = req.body && req.body.data;
-  if (!data || !Array.isArray(data.folders) || !Array.isArray(data.transactions) ||
-      typeof data.income !== 'number' || data.folders.length > 100 || data.transactions.length > 20000) {
-    return res.status(400).json({error:'Invalid budget data.'});
-  }
-  const json = JSON.stringify(data);
-  if (json.length > 150000) return res.status(413).json({error:'Backup is too large.'});
-  const now = new Date().toISOString();
-  db.prepare('INSERT INTO user_data (user_id,data_json,updated_at) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET data_json=excluded.data_json,updated_at=excluded.updated_at')
-    .run(req.userId, json, now);
-  res.json({ok:true,updatedAt:now});
+
+app.get('/api/data', auth, (req, res) => {
+  const row = q.getBudget.get(req.userId);
+  res.json({ data: row ? JSON.parse(row.json) : emptyData(0) });
 });
-app.post('/api/logout', auth, (req,res) => {
-  const raw = (req.headers.authorization || '').slice(7);
-  db.prepare('DELETE FROM sessions WHERE token_hash=?').run(tokenHash(raw));
-  res.json({ok:true});
+
+app.put('/api/data', auth, (req, res) => {
+  const d = req.body?.data;
+  if (!d || !Array.isArray(d.folders) || !Array.isArray(d.transactions))
+    return res.status(400).json({ error: 'Invalid data.' });
+  q.putBudget.run(req.userId, JSON.stringify(d));
+  res.json({ ok: true });
 });
-app.get('*', (req,res) => res.sendFile(path.join(__dirname,'public','index.html')));
-app.listen(PORT, '0.0.0.0', () => console.log(`Budget tracker listening on ${PORT}`));
+
+app.post('/api/logout', auth, (req, res) => { q.delSession.run(req.tokenHash); res.json({ ok: true }); });
+app.get('/health', (_, res) => res.json({ ok: true }));
+app.use(express.static(path.join(__dirname, 'public')));
+app.use((e, _req, res, _next) => { console.error(e); res.status(500).json({ error: 'Server error. Please retry.' }); });
+
+// Daily backup (keeps last 14) + expired-session cleanup.
+async function maintenance() {
+  try {
+    q.purge.run(Date.now());
+    await db.backup(path.join(DIR, 'backups', `budget-${new Date().toISOString().slice(0, 10)}.db`));
+    const files = fs.readdirSync(path.join(DIR, 'backups')).sort();
+    files.slice(0, Math.max(0, files.length - 14)).forEach(f => fs.unlinkSync(path.join(DIR, 'backups', f)));
+  } catch (e) { console.error('maintenance failed', e); }
+}
+maintenance(); setInterval(maintenance, 24 * 3600 * 1000);
+app.listen(PORT, () => console.log('Budget Folders running on :' + PORT + ' | data dir: ' + DIR));
